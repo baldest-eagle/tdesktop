@@ -29,16 +29,22 @@ class ReactionPanel;
 
 class MessageField final {
 public:
+	// FORK_FEATURE: pinned_chat_compose
+	// limitOverride > 0 replaces the group-call message length limit,
+	// e.g. with PremiumLimits::messageLengthCurrent() for peer chats.
 	MessageField(
 		not_null<QWidget*> parent,
 		std::shared_ptr<ChatHelpers::Show> show,
-		PeerData *peer);
+		PeerData *peer,
+		int limitOverride = 0);
 	~MessageField();
 
 	void resizeToWidth(int newWidth);
 	void move(int x, int y);
 	void toggle(bool shown);
 	void raise();
+	// FORK_FEATURE: pinned_chat_compose
+	void clearText();
 	[[nodiscard]] bool ownsReactionPanelInput(QPoint globalPosition) const;
 
 	[[nodiscard]] int height() const;

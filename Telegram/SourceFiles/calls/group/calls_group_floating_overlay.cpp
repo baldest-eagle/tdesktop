@@ -11,6 +11,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "calls/group/calls_group_messages.h"
 #include "calls/group/calls_group_messages_ui.h"
 #include "calls/group/calls_group_panel.h"
+#include "calls/group/calls_group_message_field.h"
+#include "api/api_common.h"
+#include "apiwrap.h"
+#include "data/data_chat_participant_status.h"
+#include "data/data_premium_limits.h"
 #include "data/data_group_call.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
@@ -18,8 +23,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_item.h"
 #include "history/view/history_view_element.h"
 #include "chat_helpers/compose/compose_show.h"
+#include "core/application.h"
+#include "core/core_settings.h"
 #include "window/window_session_controller.h"
 #include "main/main_session.h"
+#include "base/debug_log.h"
 #include "base/platform/base_platform_info.h"
 #include "ui/platform/ui_platform_utility.h"
 #include "ui/layers/show.h"
@@ -39,6 +47,32 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_calls.h"
 
 namespace Calls::Group {
+namespace {
+
+constexpr auto kOverlayDefaultWidth = 340;
+constexpr auto kOverlayDefaultHeight = 480;
+constexpr auto kOverlayMinWidth = 280;
+constexpr auto kOverlayMinHeight = 320;
+constexpr auto kOverlayResizeGrip = 32;
+constexpr auto kOverlayResizeEdge = 8;
+constexpr auto kOverlayWidthKey = "call_overlay_width"_cs;
+constexpr auto kOverlayHeightKey = "call_overlay_height"_cs;
+
+[[nodiscard]] QSize SavedOverlaySize() {
+	auto &settings = Core::App().settings();
+	return QSize(
+		settings.readPref<int>(kOverlayWidthKey, kOverlayDefaultWidth),
+		settings.readPref<int>(kOverlayHeightKey, kOverlayDefaultHeight)
+	).expandedTo(QSize(kOverlayMinWidth, kOverlayMinHeight));
+}
+
+void SaveOverlaySize(QSize size) {
+	auto &settings = Core::App().settings();
+	settings.writePref<int>(kOverlayWidthKey, size.width());
+	settings.writePref<int>(kOverlayHeightKey, size.height());
+}
+
+} // namespace
 
 class HeaderButton final : public Ui::AbstractButton {
 public:
@@ -275,6 +309,7 @@ FloatingOverlay::FloatingOverlay(not_null<Panel*> panel)
 : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
 , _panel(panel)
 , _opaqueBg(::Platform::IsWindows()) {
+	setMouseTracking(true);
 	if (_opaqueBg) {
 		Ui::Platform::SetWindowCornerRounded(this);
 	} else {
@@ -283,7 +318,8 @@ FloatingOverlay::FloatingOverlay(not_null<Panel*> panel)
 	setAttribute(Qt::WA_ShowWithoutActivating);
 
 	const auto screen = QApplication::primaryScreen()->availableGeometry();
-	setGeometry(screen.width() - 360, 100, 340, 480);
+	const auto size = SavedOverlaySize().boundedTo(screen.size());
+	setGeometry(screen.width() - size.width() - 20, 100, size.width(), size.height());
 
 	_tabs.push_back({ nullptr, u"Call Chat"_q });
 
@@ -407,13 +443,11 @@ void FloatingOverlay::toggleSearch() {
 	}
 	if (_messagesUi) {
 		_messagesUi->setVisible(!_searchOpen);
-		if (!_searchOpen) {
-			const auto footerH = 26;
-			const auto bottom = height() - footerH;
-			const auto h = bottom - 39;
-			_messagesUi->move(4, bottom, width() - 8, h);
-		}
 	}
+	if (_peerField) {
+		_peerField->toggle(!_searchOpen);
+	}
+	layoutChatContent();
 	updateSearchResults();
 	update();
 }
@@ -500,6 +534,22 @@ void FloatingOverlay::keyPressEvent(QKeyEvent *event) {
 void FloatingOverlay::mousePressEvent(QMouseEvent *event) {
 	if (event->button() == Qt::LeftButton && !_passthrough) {
 		const auto pos = event->pos();
+		// FORK_FEATURE: drag_anywhere / resize_zones
+		if (const auto mode = resizeModeAt(pos); mode != ResizeMode::None) {
+			_resizing = true;
+			_resizeMode = mode;
+			_resizeStart = event->globalPos();
+			_resizeStartSize = size();
+			_resizeStartGeometry = geometry();
+			LOG((u"Overlay resize press mode=%1 pos=%2,%3 size=%4x%5"_q
+				.arg(int(mode))
+				.arg(pos.x())
+				.arg(pos.y())
+				.arg(size().width())
+				.arg(size().height())));
+			event->accept();
+			return;
+		}
 		if (_searchOpen) {
 			for (const auto &res : _searchResults) {
 				if (res.openChatRect.contains(pos)) {
@@ -544,25 +594,60 @@ void FloatingOverlay::mousePressEvent(QMouseEvent *event) {
 					return;
 				} else if (tr.rect.contains(pos)) {
 					setActiveTab(i);
-					event->accept();
-					return;
+					// Fall through: a tab press also arms window drag,
+					// so tabs filling the top bar no longer block it.
+					break;
 				}
 			}
 		}
 
-		if (pos.y() <= 38 || pos.y() >= height() - 26) {
-			_dragging = true;
-			_dragStart = event->globalPos();
-			_startGeometry = geometry();
-		}
+		// FORK_FEATURE: drag_anywhere
+		// Any press reaching here was not consumed by a control above
+		// (header buttons, opacity slider and the compose field are
+		// child widgets; search-result actions return earlier) and
+		// the messages scroll is mouse-transparent, so the whole
+		// surface can grab the window, not just header/footer strips.
+		_dragging = true;
+		_dragStart = event->globalPos();
+		_startGeometry = geometry();
 	}
 	QWidget::mousePressEvent(event);
 }
 
 void FloatingOverlay::mouseMoveEvent(QMouseEvent *event) {
-	if (_dragging) {
+	if (_resizing) {
+		// FORK_FEATURE: drag_anywhere / resize_zones
+		const auto delta = event->globalPos() - _resizeStart;
+		auto newSize = _resizeStartSize;
+		if (_resizeMode == ResizeMode::East
+			|| _resizeMode == ResizeMode::Corner) {
+			newSize.setWidth(_resizeStartSize.width() + delta.x());
+		}
+		if (_resizeMode == ResizeMode::South
+			|| _resizeMode == ResizeMode::Corner) {
+			newSize.setHeight(_resizeStartSize.height() + delta.y());
+		}
+		newSize = newSize.expandedTo(QSize(kOverlayMinWidth, kOverlayMinHeight));
+		setGeometry(QRect(_resizeStartGeometry.topLeft(), newSize));
+	} else if (_dragging) {
 		const auto delta = event->globalPos() - _dragStart;
 		setGeometry(_startGeometry.translated(delta));
+	} else if (!(event->buttons() & Qt::LeftButton)) {
+		// FORK_FEATURE: drag_anywhere / resize_zones
+		switch (resizeModeAt(event->pos())) {
+		case ResizeMode::Corner:
+			setCursor(Qt::SizeFDiagCursor);
+			break;
+		case ResizeMode::East:
+			setCursor(Qt::SizeHorCursor);
+			break;
+		case ResizeMode::South:
+			setCursor(Qt::SizeVerCursor);
+			break;
+		case ResizeMode::None:
+			unsetCursor();
+			break;
+		}
 	}
 	QWidget::mouseMoveEvent(event);
 }
@@ -570,6 +655,14 @@ void FloatingOverlay::mouseMoveEvent(QMouseEvent *event) {
 void FloatingOverlay::mouseReleaseEvent(QMouseEvent *event) {
 	if (event->button() == Qt::LeftButton) {
 		_dragging = false;
+		if (_resizing) {
+			_resizing = false;
+			_resizeMode = ResizeMode::None;
+			SaveOverlaySize(size());
+			LOG((u"Overlay resize release saved size=%1x%2"_q
+				.arg(size().width())
+				.arg(size().height())));
+		}
 	}
 	QWidget::mouseReleaseEvent(event);
 }
@@ -638,8 +731,14 @@ void FloatingOverlay::paintEvent(QPaintEvent *event) {
 	hintFont.setPointSize(std::max(8, hintFont.pointSize() - 2));
 	p.setFont(hintFont);
 	p.setPen(QColor(135, 140, 150, 190));
-	p.drawText(QRect(185, height() - footerH, width() - 195, footerH), Qt::AlignVCenter | Qt::AlignRight,
+	p.drawText(QRect(185, height() - footerH, width() - 195 - kOverlayResizeGrip, footerH), Qt::AlignVCenter | Qt::AlignRight,
 		u"Ctrl+Shift+T hide"_q);
+
+	const auto grip = resizeGripRect();
+	p.setPen(QPen(QColor(135, 140, 150, 150), 1.2));
+	for (auto i = 1; i <= 3; ++i) {
+		p.drawLine(grip.right() - i * 6, grip.bottom() - 1, grip.right() - 1, grip.bottom() - i * 6);
+	}
 
 	if (_tabs.size() <= 1 && !_searchOpen) {
 		p.setFont(st::semiboldFont);
@@ -739,11 +838,7 @@ void FloatingOverlay::paintEvent(QPaintEvent *event) {
 void FloatingOverlay::resizeEvent(QResizeEvent *event) {
 	QWidget::resizeEvent(event);
 	const auto footerH = 26;
-	if (!_searchOpen && _messagesUi) {
-		const auto bottom = height() - footerH;
-		const auto h = bottom - 39;
-		_messagesUi->move(4, bottom, width() - 8, h);
-	}
+	layoutChatContent();
 	if (_opacitySlider) {
 		_opacitySlider->setGeometry(10, height() - footerH + 2, 175, 22);
 	}
@@ -788,6 +883,8 @@ void FloatingOverlay::setupUI() {
 
 void FloatingOverlay::setupChatContent() {
 	_messagesUi = nullptr;
+	// FORK_FEATURE: pinned_chat_compose
+	_peerField = nullptr;
 	_tabLifetime.destroy();
 
 	const auto &tab = _tabs[_activeTabIndex];
@@ -863,14 +960,62 @@ void FloatingOverlay::setupChatContent() {
 			rpl::single(false),
 			rpl::single(true),
 			[=](QPoint) { return false; });
+
+		// FORK_FEATURE: pinned_chat_compose
+		// Reuse the group-call MessageField as a live compose box for the
+		// pinned peer chat. The group-call 128-char limit is replaced
+		// with the account message length limit; submitted text goes
+		// through the same Api::sendMessage path as the main window.
+		_peerField = std::make_unique<MessageField>(
+			this,
+			_panel->uiShow(),
+			peer.get(),
+			Data::PremiumLimits(&peer->session()).messageLengthCurrent());
+		_peerField->submitted(
+		) | rpl::on_next([=](TextWithTags text) {
+			if (text.text.trimmed().isEmpty()) {
+				return;
+			}
+			if (!Data::CanSendTexts(peer)) {
+				return;
+			}
+			auto history = peer->owner().history(peer);
+			auto message = Api::MessageToSend(Api::SendAction(history));
+			message.action.clearDraft = false;
+			message.textWithTags = std::move(text);
+			peer->session().api().sendMessage(std::move(message));
+			_peerField->clearText();
+		}, _peerField->lifetime());
+		_peerField->closeRequests(
+		) | rpl::on_next([=] {
+			_peerField->clearText();
+		}, _peerField->lifetime());
+		_peerField->heightValue(
+		) | rpl::on_next([=] {
+			layoutChatContent();
+		}, _peerField->lifetime());
+		_peerField->resizeToWidth(width() - 8);
+		layoutChatContent();
+		_peerField->toggle(!_searchOpen);
 	}
 
 	if (_messagesUi) {
-		const auto footerH = 26;
-		const auto bottom = height() - footerH;
-		const auto h = bottom - 39;
-		_messagesUi->move(4, bottom, width() - 8, h);
 		_messagesUi->setVisible(!_searchOpen);
+	}
+	layoutChatContent();
+}
+
+void FloatingOverlay::layoutChatContent() {
+	const auto footerH = 26;
+	const auto fieldH = _peerField ? _peerField->height() : 0;
+	const auto bottom = height() - footerH - fieldH;
+	if (_peerField) {
+		_peerField->resizeToWidth(std::max(0, width() - 8));
+		_peerField->move(4, bottom);
+		_peerField->raise();
+	}
+	if (_messagesUi) {
+		_messagesUi->move(4, bottom, width() - 8, std::max(0, bottom - 39));
 	}
 }
 
@@ -890,6 +1035,33 @@ void FloatingOverlay::updateGeometry() {
 		geo.moveTop(screen.top());
 	}
 	setGeometry(geo);
+}
+
+auto FloatingOverlay::resizeModeAt(QPoint pos) const -> ResizeMode {
+	// FORK_FEATURE: drag_anywhere / resize_zones
+	const auto right = pos.x() >= width() - kOverlayResizeEdge;
+	const auto bottom = pos.y() >= height() - kOverlayResizeEdge;
+	if (right && bottom) {
+		return ResizeMode::Corner;
+	}
+	if (resizeGripRect().contains(pos)) {
+		return ResizeMode::Corner;
+	}
+	if (right) {
+		return ResizeMode::East;
+	}
+	if (bottom) {
+		return ResizeMode::South;
+	}
+	return ResizeMode::None;
+}
+
+QRect FloatingOverlay::resizeGripRect() const {
+	return QRect(
+		width() - kOverlayResizeGrip,
+		height() - kOverlayResizeGrip,
+		kOverlayResizeGrip,
+		kOverlayResizeGrip);
 }
 
 void FloatingOverlay::togglePassthrough() {

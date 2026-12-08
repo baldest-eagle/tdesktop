@@ -21,6 +21,7 @@ namespace Calls::Group {
 
 class Panel;
 class MessagesUi;
+class MessageField;
 class HeaderButton;
 class OpacitySlider;
 
@@ -74,13 +75,24 @@ private:
 	void togglePassthrough();
 	void toggleSearch();
 	void setupChatContent();
+	void layoutChatContent();
 	void updateTabRects();
 	void updateSearchResults();
+	// FORK_FEATURE: drag_anywhere / resize_zones
+	enum class ResizeMode { None, East, South, Corner };
+	[[nodiscard]] ResizeMode resizeModeAt(QPoint pos) const;
+	[[nodiscard]] QRect resizeGripRect() const;
 
 	const not_null<Panel*> _panel;
 	bool _dragging = false;
 	QPoint _dragStart;
 	QRect _startGeometry;
+	bool _resizing = false;
+	// FORK_FEATURE: drag_anywhere / resize_zones
+	ResizeMode _resizeMode = ResizeMode::None;
+	QRect _resizeStartGeometry;
+	QPoint _resizeStart;
+	QSize _resizeStartSize;
 	bool _passthrough = false;
 
 	float _opacity = 0.92f;
@@ -95,6 +107,8 @@ private:
 	object_ptr<OpacitySlider> _opacitySlider = { nullptr };
 
 	std::unique_ptr<MessagesUi> _messagesUi;
+	// FORK_FEATURE: pinned_chat_compose
+	std::unique_ptr<MessageField> _peerField;
 
 	std::vector<OverlayTab> _tabs;
 	int _activeTabIndex = 0;

@@ -324,11 +324,14 @@ void ReactionPanel::updateShowState() {
 MessageField::MessageField(
 	not_null<QWidget*> parent,
 	std::shared_ptr<ChatHelpers::Show> show,
-	PeerData *peer)
+	PeerData *peer,
+	int limitOverride)
 : _parent(parent)
 , _show(std::move(show))
 , _wrap(std::make_unique<Ui::RpWidget>(_parent))
-, _limit(_show->session().appConfig().groupCallMessageLengthLimit()) {
+, _limit(limitOverride > 0
+	? limitOverride
+	: _show->session().appConfig().groupCallMessageLengthLimit()) {
 	createControls(peer);
 }
 
@@ -621,6 +624,10 @@ void MessageField::raise() {
 	if (_emojiPanel) {
 		_emojiPanel->raise();
 	}
+}
+
+void MessageField::clearText() {
+	_field->setText(QString());
 }
 
 bool MessageField::ownsReactionPanelInput(QPoint globalPosition) const {
