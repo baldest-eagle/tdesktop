@@ -60,6 +60,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "menu/menu_send.h"
+#include "base/debug_log.h"
 #include "base/event_filter.h"
 #include "base/unixtime.h"
 #include "base/qt_signal_producer.h"
@@ -665,6 +666,18 @@ void Panel::initWindow() {
 		const auto type = e->type();
 		if (type == QEvent::Close && handleClose()) {
 			e->ignore();
+			return base::EventFilterResult::Cancel;
+		} else if (type == QEvent::KeyPress
+			&& static_cast<QKeyEvent*>(e.get())->key() == Qt::Key_Z
+			&& (static_cast<QKeyEvent*>(e.get())->modifiers()
+				& Qt::ControlModifier)) {
+			// FORK_FEATURE: pin_undo
+			const auto keyEvent = static_cast<QKeyEvent*>(e.get());
+			if (keyEvent->modifiers() & Qt::ShiftModifier) {
+				redoLastPinOperation();
+			} else {
+				undoLastPinOperation();
+			}
 			return base::EventFilterResult::Cancel;
 		} else if (_call->rtmp()
 			&& (type == QEvent::KeyPress || type == QEvent::KeyRelease)) {
@@ -1730,6 +1743,95 @@ void Panel::setupVideo(not_null<Viewport*> viewport) {
 	}, viewport->lifetime());
 }
 
+// FORK_FEATURE: pin_undo
+void Panel::recordPinHistory(int screenIndex) {
+	if (!_pinHistoryRecording || !_displayCoordinator) {
+		return;
+	}
+	if (!_pinHistoryEntryOpen) {
+		_pinHistoryEntryOpen = true;
+		_pinUndoStack.push_back(PinHistoryEntry());
+		_pinRedoStack.clear();
+		if (_pinUndoStack.size() > 20) {
+			_pinUndoStack.erase(_pinUndoStack.begin());
+		}
+		crl::on_main(this, [=] {
+			_pinHistoryEntryOpen = false;
+		});
+	}
+	auto &entry = _pinUndoStack.back();
+	if (!entry.pinnedByScreen.contains(screenIndex)) {
+		entry.pinnedByScreen[screenIndex] =
+			_displayCoordinator->pinnedEndpoints(screenIndex);
+	}
+}
+
+// FORK_FEATURE: pin_undo
+Panel::PinHistoryEntry Panel::currentPinHistory(
+		const PinHistoryEntry &entry) const {
+	PinHistoryEntry result;
+	if (_displayCoordinator) {
+		for (const auto &item : entry.pinnedByScreen) {
+			result.pinnedByScreen[item.first] =
+				_displayCoordinator->pinnedEndpoints(item.first);
+		}
+	}
+	return result;
+}
+
+// FORK_FEATURE: pin_undo
+void Panel::restorePinHistory(const PinHistoryEntry &entry) {
+	if (!_displayCoordinator) {
+		return;
+	}
+	_pinHistoryRecording = false;
+	for (const auto &item : entry.pinnedByScreen) {
+		const auto screenIndex = item.first;
+		const auto &target = item.second;
+		const auto current =
+			_displayCoordinator->pinnedEndpoints(screenIndex);
+		const auto targetSet = std::set<VideoEndpoint>(
+			target.begin(), target.end());
+		const auto currentSet = std::set<VideoEndpoint>(
+			current.begin(), current.end());
+		for (const auto &endpoint : current) {
+			if (!targetSet.contains(endpoint)) {
+				unpinFromScreen(screenIndex, endpoint);
+			}
+		}
+		for (const auto &endpoint : target) {
+			if (!currentSet.contains(endpoint)) {
+				pinToScreen(screenIndex, endpoint);
+			}
+		}
+	}
+	_pinHistoryRecording = true;
+}
+
+// FORK_FEATURE: pin_undo
+void Panel::undoLastPinOperation() {
+	if (_pinUndoStack.empty()) {
+		return;
+	}
+	auto entry = _pinUndoStack.back();
+	_pinUndoStack.pop_back();
+	_pinRedoStack.push_back(currentPinHistory(entry));
+	restorePinHistory(entry);
+	LOG((u"Pin undo applied"_q));
+}
+
+// FORK_FEATURE: pin_undo
+void Panel::redoLastPinOperation() {
+	if (_pinRedoStack.empty()) {
+		return;
+	}
+	auto entry = _pinRedoStack.back();
+	_pinRedoStack.pop_back();
+	_pinUndoStack.push_back(currentPinHistory(entry));
+	restorePinHistory(entry);
+	LOG((u"Pin redo applied"_q));
+}
+
 void Panel::pinToScreen(int screenIndex, const VideoEndpoint &endpoint) {
 	if (!endpoint || !_displayCoordinator) {
 		return;
@@ -1744,6 +1846,7 @@ void Panel::pinToScreen(int screenIndex, const VideoEndpoint &endpoint) {
 	if (!row) {
 		return;
 	}
+	recordPinHistory(screenIndex);
 	_displayCoordinator->pinToScreen(
 		screenIndex,
 		endpoint,
@@ -1757,6 +1860,10 @@ void Panel::pinToScreen(int screenIndex, const VideoEndpoint &endpoint) {
 }
 
 void Panel::unpinFromScreen(int screenIndex, const VideoEndpoint &endpoint) {
+	if (_displayCoordinator
+		&& _displayCoordinator->isPinnedOnScreen(screenIndex, endpoint)) {
+		recordPinHistory(screenIndex);
+	}
 	if (_displayCoordinator) {
 		_displayCoordinator->unpinFromScreen(screenIndex, endpoint);
 		if (!_displayCoordinator->isPinnedOnAnyScreen(endpoint)) {

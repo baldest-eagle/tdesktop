@@ -123,6 +123,10 @@ public:
 	void hideFromGrids(const VideoEndpoint &endpoint, bool alsoMain);
 	void showInGrids(const VideoEndpoint &endpoint);
 
+	// FORK_FEATURE: pin_undo
+	void undoLastPinOperation();
+	void redoLastPinOperation();
+
 	rpl::lifetime &lifetime();
 
 private:
@@ -151,6 +155,18 @@ private:
 	void initGeometry(ConferencePanelMigration info);
 	void setupScheduledLabels(rpl::producer<TimeId> date);
 	void setupMembers();
+
+	// FORK_FEATURE: pin_undo
+	// Snapshot of routed endpoints per screen, taken before a mutation.
+	// Mutations within one event-loop turn (e.g. a Replace button's
+	// unpins + pin) coalesce into a single entry via _pinHistoryEntryOpen.
+	struct PinHistoryEntry {
+		std::map<int, std::vector<VideoEndpoint>> pinnedByScreen;
+	};
+	void recordPinHistory(int screenIndex);
+	[[nodiscard]] PinHistoryEntry currentPinHistory(
+		const PinHistoryEntry &entry) const;
+	void restorePinHistory(const PinHistoryEntry &entry);
 
 public:
 	void setupVideo(not_null<Viewport*> viewport);
@@ -306,6 +322,12 @@ private:
 
 	std::unique_ptr<DisplayCoordinator> _displayCoordinator;
 	std::unique_ptr<FloatingOverlay> _floatingOverlay;
+
+	// FORK_FEATURE: pin_undo
+	std::vector<PinHistoryEntry> _pinUndoStack;
+	std::vector<PinHistoryEntry> _pinRedoStack;
+	bool _pinHistoryRecording = true;
+	bool _pinHistoryEntryOpen = false;
 
 	const std::unique_ptr<Toasts> _toasts;
 

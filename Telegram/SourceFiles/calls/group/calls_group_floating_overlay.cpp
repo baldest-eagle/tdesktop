@@ -513,6 +513,18 @@ void FloatingOverlay::keyPressEvent(QKeyEvent *event) {
 			update();
 		}
 		return;
+	} else if (event->key() == Qt::Key_Z
+		&& (event->modifiers() & Qt::ControlModifier)
+		&& !_searchOpen) {
+		// FORK_FEATURE: pin_undo
+		// Only reached when the overlay itself has focus; a focused
+		// compose field consumes Ctrl+Z for text undo first.
+		if (event->modifiers() & Qt::ShiftModifier) {
+			_panel->redoLastPinOperation();
+		} else {
+			_panel->undoLastPinOperation();
+		}
+		return;
 	} else if (_searchOpen) {
 		if (event->key() == Qt::Key_Backspace) {
 			if (!_searchQuery.isEmpty()) {
